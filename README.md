@@ -1,3 +1,5 @@
+[![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/shubhamdhoke502/badge.svg)](https://hub.xerj.org/contributors/shubhamdhoke502)
+
 ## MindGate AI System Architecture & Local AI Document Research Engine
 
 **Created by:** Shubham Dhoke  
