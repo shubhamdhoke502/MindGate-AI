@@ -63,10 +63,17 @@ class ChatHistoryManager:
         with self._lock:
             if not os.path.exists(self.history_file):
                 self._write_history([])
-            with open(self.history_file, "r", encoding="utf-8") as f:
-                history = json.load(f)
+            try:
+                with open(self.history_file, "r", encoding="utf-8") as f:
+                    history = json.load(f)
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning("Resetting invalid chat history %s: %s", self.history_file, exc)
+                history = []
+                self._write_history(history)
             if not isinstance(history, list):
-                raise ValueError("Chat history must contain a JSON array.")
+                logger.warning("Resetting chat history with invalid structure: %s", self.history_file)
+                history = []
+                self._write_history(history)
             return history
 
     def clear_history(self):
