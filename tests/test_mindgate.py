@@ -71,6 +71,79 @@ class ParserTests(unittest.TestCase):
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_semantic_lexical_expansion_retrieves_related_wording(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = VectorStoreManager(storage_dir=directory)
+            store.upsert_chunks([{
+                "chunk_id": "refund-period",
+                "text": "A reimbursement is permitted for fourteen calendar days after purchase.",
+                "metadata": {"file_name": "policy.txt", "page_number": 1, "line_start": 1, "line_end": 1},
+            }])
+            engine = MindGateEngine.__new__(MindGateEngine)
+            engine.vector_store = store
+            engine.latest_uploaded_file = "policy.txt"
+            result = engine.retrieve_relevant_chunks(
+                "How long is the refund validity period?",
+                active_doc="policy.txt",
+            )
+            store.close()
+
+        self.assertTrue(result)
+        self.assertIn("fourteen calendar days", result[0]["text"])
+
+    def test_multi_section_query_retrieves_evidence_for_both_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = VectorStoreManager(storage_dir=directory)
+            store.upsert_chunks([
+                {
+                    "chunk_id": "section-2",
+                    "text": "Section 2 requires two signatures for approval.",
+                    "metadata": {"file_name": "rules.txt", "page_number": 2, "line_start": 1, "line_end": 1},
+                },
+                {
+                    "chunk_id": "section-5",
+                    "text": "Section 5 requires board review before implementation.",
+                    "metadata": {"file_name": "rules.txt", "page_number": 5, "line_start": 1, "line_end": 1},
+                },
+            ])
+            engine = MindGateEngine.__new__(MindGateEngine)
+            engine.vector_store = store
+            engine.latest_uploaded_file = "rules.txt"
+            result = engine.retrieve_relevant_chunks(
+                "Compare Section 2 and Section 5",
+                active_doc="rules.txt",
+            )
+            result_text = "\n".join(chunk["text"] for chunk in result)
+            store.close()
+
+        self.assertIn("Section 2", result_text)
+        self.assertIn("Section 5", result_text)
+
+    def test_prompt_adapts_to_evidence_and_comparison_intents(self):
+        engine = MindGateEngine.__new__(MindGateEngine)
+        engine.latest_uploaded_file = "report.pdf"
+        engine.container_memory = ContainerMemoryManager
+        chunks = [
+            {
+                "text": "Section 2 allows remote work.",
+                "metadata": {"file_name": "report.pdf", "page_number": 2, "line_start": 3, "line_end": 5},
+            },
+            {
+                "text": "Section 5 requires office attendance.",
+                "metadata": {"file_name": "report.pdf", "page_number": 5, "line_start": 8, "line_end": 10},
+            },
+        ]
+
+        prompt, citations = engine._build_prompt_and_citations(
+            "Compare Section 2 and Section 5",
+            chunks,
+            "report.pdf",
+        )
+
+        self.assertIn("Compare the relevant sections explicitly", prompt)
+        self.assertEqual(len(citations), 2)
+        self.assertEqual(citations[0]["page"], 2)
+        self.assertIn("Section 2", citations[0]["citation_text"])
     def test_bm25_is_local_and_never_escapes_requested_document(self):
         with tempfile.TemporaryDirectory() as directory:
             store = VectorStoreManager(storage_dir=directory)
