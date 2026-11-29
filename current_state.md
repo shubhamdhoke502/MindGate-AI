@@ -28,9 +28,9 @@ Run the full test suite from the repository root:
 The automated suite covers PDF coordinates and metadata, Hindi/Marathi script
 handling, DOCX parsing, FTS5 ranking and workspace isolation, stale-index
 replacement, cache keys, concurrent history writes, API validation/resource
-limits, cross-origin rejection, Ollama error handling, and
+limits, corruption recovery, cross-origin rejection, Ollama error handling, and
 upload/index/chat/stream/history flows. The full root-level discovery command
-currently passes **21 tests**. It does not require Ollama.
+currently passes **23 tests**. It does not require Ollama.
 
 Final static checks also passed: Python `compileall`, parsing the UI's inline
 JavaScript with Node.js, `pip check`, and `git diff --check`.
