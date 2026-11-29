@@ -295,6 +295,8 @@ class MindGateEngine:
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=180) as response:
                 res = json.loads(response.read().decode("utf-8"))
+                if res.get("error"):
+                    raise RuntimeError(str(res["error"]))
                 slm_response = res.get("response", "")
         except Exception as e:
             logger.error("Local Ollama inference failed: %s", e, exc_info=True)
@@ -357,6 +359,7 @@ class MindGateEngine:
         }
 
         full_response = ""
+        saw_done = False
         try:
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
@@ -371,7 +374,11 @@ class MindGateEngine:
                             raise RuntimeError("Local Ollama returned a non-text response token.")
                         done = decoded.get("done", False)
                         full_response += token
+                        if done:
+                            saw_done = True
                         yield f"data: {json.dumps({'token': token, 'done': done})}\n\n"
+            if not saw_done:
+                yield f"data: {json.dumps({'token': '', 'done': True})}\n\n"
             if not full_response.strip():
                 raise RuntimeError("Local Ollama returned an empty response.")
         except Exception as e:
