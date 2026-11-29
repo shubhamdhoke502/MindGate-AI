@@ -91,7 +91,16 @@ def _engine_for_workspace(workspace_id: str) -> MindGateEngine:
                 if indexed_name not in source_names:
                     engine.vector_store.remove_document(indexed_name)
             for path in supported_files:
-                engine.ingest_document(str(path))
+                try:
+                    engine.ingest_document(str(path))
+                except Exception as exc:
+                    logger.error(
+                        "Could not restore document %s in workspace %s: %s",
+                        path.name,
+                        workspace_id,
+                        exc,
+                    )
+                    engine.vector_store.remove_document(path.name)
             _engines[workspace_id] = engine
         return engine
 
