@@ -33,10 +33,27 @@ class ContainerMemoryManager:
     def _load_file(self) -> Dict[str, Any]:
         """Loads raw JSON memory file."""
         self._ensure_memory_file()
-        with open(self.memory_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        try:
+            with open(self.memory_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning("Resetting invalid MindGate memory file %s: %s", self.memory_file, exc)
+            data = {
+                "workspace_id": os.path.basename(self.workspace_dir),
+                "created_at": datetime.now().isoformat(),
+                "documents": [],
+                "memory_highlights": []
+            }
+            self._save_file(data)
         if not isinstance(data, dict) or not isinstance(data.get("documents"), list) or not isinstance(data.get("memory_highlights"), list):
-            raise ValueError(f"Invalid MindGate memory file: {self.memory_file}")
+            logger.warning("Resetting MindGate memory with invalid structure: %s", self.memory_file)
+            data = {
+                "workspace_id": os.path.basename(self.workspace_dir),
+                "created_at": datetime.now().isoformat(),
+                "documents": [],
+                "memory_highlights": []
+            }
+            self._save_file(data)
         return data
 
     def _save_file(self, data: Dict[str, Any]) -> None:
