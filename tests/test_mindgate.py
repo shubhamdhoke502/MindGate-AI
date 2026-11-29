@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from modules.app import MindGateEngine
 from modules.chunk_cache import ChunkCacheManager
 from modules.chat_history import ChatHistoryManager
+from modules.container import ContainerMemoryManager
 from modules.parser import parse_pdf_production_grade
 from modules.vector_db import VectorStoreManager
 from ui import app_server
@@ -233,6 +234,26 @@ class RetrievalTests(unittest.TestCase):
             messages = history.get_all_messages()
 
         self.assertEqual(len(messages), 40)
+
+    def test_corrupt_chat_history_and_memory_are_recovered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = ChatHistoryManager(workspace_dir=directory)
+            history_path = Path(history.history_file)
+            history_path.write_text("{not valid json", encoding="utf-8")
+
+            history.save_message("user", "Recovered message")
+            self.assertEqual(history.get_all_messages()[0]["content"], "Recovered message")
+
+            memory = ContainerMemoryManager(
+                storage_dir=str(Path(directory) / ".mindgate"),
+                workspace_id="memory",
+            )
+            Path(memory.memory_file).write_text("{not valid json", encoding="utf-8")
+
+            recall = memory.handle_at_trigger("")
+
+        self.assertEqual(recall["matching_documents"], [])
+        self.assertEqual(recall["matching_highlights"], [])
 
     def test_deleted_storage_directory_is_recreated_for_active_engine(self):
         with tempfile.TemporaryDirectory() as directory:
