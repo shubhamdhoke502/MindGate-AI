@@ -207,6 +207,29 @@ class VectorStoreManager:
             for row in rows
         ]
 
+    def get_chunks_for_page(self, file_name: str, page_number: int) -> List[Dict[str, Any]]:
+        """Return one document page in extracted line order."""
+        self._ensure_database_present()
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT chunk_id, text, metadata FROM chunks
+                WHERE file_name = ?
+                  AND CAST(json_extract(metadata, '$.page_number') AS INTEGER) = ?
+                ORDER BY CAST(json_extract(metadata, '$.line_start') AS INTEGER),
+                         chunk_id
+                """,
+                (file_name, page_number),
+            ).fetchall()
+        return [
+            {
+                "chunk_id": row["chunk_id"],
+                "text": row["text"],
+                "metadata": json.loads(row["metadata"]),
+            }
+            for row in rows
+        ]
+
     def list_documents(self) -> List[str]:
         self._ensure_database_present()
         with self._lock:
