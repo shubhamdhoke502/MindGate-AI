@@ -7,7 +7,15 @@
 - Per-workspace SQLite FTS5 persistence, chat history, and JSON memory. Source
   metadata includes file size, PDF page count, ingestion time, chunk character
   count, and a script-based language label.
-- Local BM25 retrieval with a strict active-document filter and two-result context limit.
+- Local SQLite FTS5/BM25 retrieval with strict workspace and active-document isolation,
+  direct page-metadata retrieval, query-clause searches merged by reciprocal-rank
+  fusion, and all-chunk retrieval for broad document overviews.
+- Prompt context is capped at 12,000 characters; omitted retrieved chunks are
+  disclosed to the model, so a truncated overview is not presented as complete.
+- Same-document recent conversation turns support follow-up reference resolution
+  but are explicitly separated from document evidence.
+- Separate retrieval, model-check, synchronous generation, streaming time-to-first-token,
+  and terminal-event timing logs.
 - Local Ollama answer generation, SSE responses, `@` memory recall, and page/line citations.
 - Answer-and-citation persistence in the local memory container; `@` can recall saved answers.
 - Restored workspace document lists and per-document chat history in the UI; PDF sources link to the cited page.
@@ -30,9 +38,10 @@ handling, DOCX parsing, FTS5 ranking and workspace isolation, stale-index
 replacement, cache keys, concurrent history writes, API validation/resource
 limits, corruption recovery, cross-origin rejection, Ollama error handling, and
 upload/index/chat/stream/history flows. Answer-engine coverage also includes
-lexical semantic expansion, multi-section retrieval, and intent-aware prompts.
-The full root-level discovery command currently passes **26 tests**. It does
-not require Ollama.
+lexical expansion, multi-part and page-specific retrieval, broad-overview coverage,
+same-document follow-up context, streaming completion integrity, and intent-aware
+prompts. The full root-level discovery command currently passes **42 tests**. It
+does not require Ollama.
 
 Final static checks also passed: Python `compileall`, parsing the UI's inline
 JavaScript with Node.js, `pip check`, and `git diff --check`.
@@ -53,9 +62,11 @@ document from the `@` suggestion list was also verified to activate that
 document and retain the completed mention in the prompt.
 
 A generated 100-page text PDF parsed and indexed into 200 chunks in **0.178
-seconds** on this Windows environment, and retrieval returned two chunks. This
-synthetic document is not representative of scanned, image-heavy, or unusually
-complex PDFs; it is not a production performance guarantee.
+seconds** on this Windows environment. Ordinary retrieval remains bounded; broad
+overview retrieval returns the selected document's chunks before prompt-budget
+truncation. This synthetic document is not representative of scanned,
+image-heavy, or unusually complex PDFs; it is not a production performance
+guarantee.
 
 ## Product requirement audit
 
@@ -65,7 +76,7 @@ complex PDFs; it is not a production performance guarantee.
 | PDF extraction with page, line range, bounding box, and document metadata | Implemented for text-based PDFs; coordinates follow extracted text blocks. |
 | 5–8 line chunks with 1–2 lines of overlap | Implemented as up to 8 extracted lines with 2-line overlap within each text block. |
 | EN/HI/MR text normalization and exact-script retrieval | Implemented with Unicode normalization, script labels, and FTS5 lexical matching; cross-lingual semantic search is not implemented. |
-| Top-2 local retrieval and strict active-document filtering | Implemented and covered by regression tests. Retrieval uses SQLite FTS5/BM25 instead of Chroma/BGE because Chroma native writes crashed in this Windows environment. |
+| Local retrieval and strict active-document filtering | Implemented with SQLite FTS5/BM25, direct page lookup, bounded query-clause searches, RRF merging, and broad-overview retrieval. Retrieval uses SQLite FTS5/BM25 instead of Chroma/BGE because Chroma native writes crashed in this Windows environment. |
 | Grounded local Ollama answers and source coordinates | Implemented; local success path tested. An LLM's factual correctness is not guaranteed by code alone. |
 | Clickable PDF citation focusing the exact line | Partial: links open the native PDF viewer at the cited page; exact-line highlighting/in-app PDF viewer is not implemented. |
 | Summary, key-point, and action-item prompts | Implemented as UI chips; output quality depends on retrieved passages and local model. |
