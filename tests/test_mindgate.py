@@ -1,4 +1,6 @@
 import gc
+import io
+import json
 import shutil
 import tempfile
 import unittest
@@ -119,6 +121,44 @@ class RetrievalTests(unittest.TestCase):
         self.assertIn("Section 2", result_text)
         self.assertIn("Section 5", result_text)
 
+    def test_general_multi_part_question_retrieves_each_clause(self):
+        deadline_chunk = {
+            "chunk_id": "deadline",
+            "text": "The project deadline is 30 June.",
+            "metadata": {"file_name": "plan.pdf", "page_number": 1},
+        }
+        owner_chunk = {
+            "chunk_id": "owner",
+            "text": "The project owner is the Operations team.",
+            "metadata": {"file_name": "plan.pdf", "page_number": 2},
+        }
+
+        class ClauseStore:
+            def query_similar_chunks(self, query, top_k, file_name_filter):
+                matches = []
+                if "deadline" in query:
+                    matches.append(deadline_chunk)
+                if "owner" in query:
+                    matches.append(owner_chunk)
+                return matches
+
+            def get_all_chunks_for_file(self, file_name, limit):
+                return []
+
+        engine = MindGateEngine.__new__(MindGateEngine)
+        engine.vector_store = ClauseStore()
+        engine.latest_uploaded_file = "plan.pdf"
+
+        result = engine.retrieve_relevant_chunks(
+            "When is the deadline and who is the owner?",
+            active_doc="plan.pdf",
+        )
+
+        self.assertEqual(
+            {chunk["chunk_id"] for chunk in result},
+            {"deadline", "owner"},
+        )
+
     def test_prompt_adapts_to_evidence_and_comparison_intents(self):
         engine = MindGateEngine.__new__(MindGateEngine)
         engine.latest_uploaded_file = "report.pdf"
@@ -144,6 +184,74 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(len(citations), 2)
         self.assertEqual(citations[0]["page"], 2)
         self.assertIn("Section 2", citations[0]["citation_text"])
+
+    def test_followup_prompt_includes_recent_turns_for_reference_resolution(self):
+        engine = MindGateEngine.__new__(MindGateEngine)
+        engine.latest_uploaded_file = "report.pdf"
+        engine.get_chat_history = lambda: [
+            {
+                "role": "user",
+                "content": "Explain the Secure Token service.",
+                "file_name": "report.pdf",
+            },
+            {
+                "role": "assistant",
+                "content": "It verifies login tokens and supports revocation.",
+                "file_name": "report.pdf",
+            },
+            {
+                "role": "user",
+                "content": "What are its advantages?",
+                "file_name": "report.pdf",
+            },
+        ]
+        chunks = [{
+            "text": "The service supports token revocation.",
+            "metadata": {"file_name": "report.pdf", "page_number": 2},
+        }]
+
+        prompt, _ = engine._build_prompt_and_citations(
+            "What are its advantages?",
+            chunks,
+            "report.pdf",
+        )
+
+        self.assertIn("Explain the Secure Token service.", prompt)
+        self.assertIn("supports revocation", prompt)
+        self.assertIn("reference resolution only", prompt)
+        self.assertIn("not document evidence", prompt)
+
+    def test_followup_context_does_not_cross_selected_documents(self):
+        history = [
+            {
+                "role": "user",
+                "content": "Explain the other document's process.",
+                "file_name": "other.pdf",
+            },
+            {
+                "role": "assistant",
+                "content": "The other process uses an approval key.",
+                "file_name": "other.pdf",
+            },
+            {
+                "role": "user",
+                "content": "What are its advantages?",
+                "file_name": "report.pdf",
+            },
+        ]
+
+        interpretation = MindGateEngine._interpret_query(
+            "What are its advantages?",
+            history,
+            active_doc="report.pdf",
+        )
+
+        self.assertTrue(interpretation["followup"])
+        self.assertIsNone(interpretation["followup_context"])
+        self.assertEqual(
+            interpretation["resolved"],
+            "What are its advantages?",
+        )
     def test_bm25_is_local_and_never_escapes_requested_document(self):
         with tempfile.TemporaryDirectory() as directory:
             store = VectorStoreManager(storage_dir=directory)
@@ -379,6 +487,348 @@ class RetrievalTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Ollama"):
                     engine.ask("How long are refunds available?", active_doc="policy.txt")
             engine.vector_store.close()
+
+    def test_sync_output_limit_is_not_archived_as_a_complete_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            source = workspace / "policy.txt"
+            source.write_text(
+                "Refunds are available within fourteen days.",
+                encoding="utf-8",
+            )
+            engine = MindGateEngine(workspace_dir=str(workspace))
+            engine.ingest_document(str(source))
+            response = io.BytesIO(json.dumps({
+                "response": "Refunds are available within",
+                "done": True,
+                "done_reason": "length",
+            }).encode("utf-8"))
+
+            with patch.object(engine, "_ensure_ollama_model_available"):
+                with patch("modules.app.urllib.request.urlopen", return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, "output length limit"):
+                        engine.ask(
+                            "How long are refunds available?",
+                            active_doc="policy.txt",
+                        )
+
+            history = engine.get_chat_history()
+            engine.close()
+
+        self.assertEqual([message["role"] for message in history], ["user"])
+
+
+class PageRetrievalTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.store = VectorStoreManager(storage_dir=self.directory.name)
+        self.store.upsert_chunks([
+            {
+                "chunk_id": "report-p1",
+                "text": "The opening paragraph concerns a sapphire policy.",
+                "metadata": {
+                    "file_name": "report.pdf",
+                    "page_number": 1,
+                    "line_start": 1,
+                    "line_end": 1,
+                },
+            },
+            {
+                "chunk_id": "report-p2",
+                "text": "Amber evidence appears only on this sheet.",
+                "metadata": {
+                    "file_name": "report.pdf",
+                    "page_number": 2,
+                    "line_start": 1,
+                    "line_end": 1,
+                },
+            },
+            {
+                "chunk_id": "report-p3",
+                "text": "Cobalt provisions conclude the report.",
+                "metadata": {
+                    "file_name": "report.pdf",
+                    "page_number": 3,
+                    "line_start": 1,
+                    "line_end": 1,
+                },
+            },
+            {
+                "chunk_id": "other-p2",
+                "text": "Another document also mentions amber evidence.",
+                "metadata": {
+                    "file_name": "other.pdf",
+                    "page_number": 2,
+                    "line_start": 1,
+                    "line_end": 1,
+                },
+            },
+        ])
+        self.engine = MindGateEngine.__new__(MindGateEngine)
+        self.engine.vector_store = self.store
+        self.engine.latest_uploaded_file = "report.pdf"
+
+    def tearDown(self):
+        self.store.close()
+        self.directory.cleanup()
+
+    def test_page_two_retrieval_uses_metadata_not_page_text_terms(self):
+        result = self.engine.retrieve_relevant_chunks(
+            "What is written on page 2?",
+            active_doc="report.pdf",
+        )
+
+        self.assertEqual([chunk["chunk_id"] for chunk in result], ["report-p2"])
+        self.assertTrue(all(chunk["metadata"]["page_number"] == 2 for chunk in result))
+        self.assertNotIn("opening paragraph", result[0]["text"])
+
+    def test_page_reference_supports_common_natural_language_forms(self):
+        cases = [
+            ("What is written on page 2?", 2),
+            ("Explain the second page", 2),
+            ("Summarize page 3 of this PDF", 3),
+            ("Explain the 2nd page of this document", 2),
+            ("What does page number two say?", 2),
+        ]
+
+        for query, expected_page in cases:
+            with self.subTest(query=query):
+                result = self.engine.retrieve_relevant_chunks(query, active_doc="report.pdf")
+                self.assertTrue(result)
+                self.assertEqual(
+                    {chunk["metadata"]["page_number"] for chunk in result},
+                    {expected_page},
+                )
+
+    def test_unrelated_numbers_do_not_become_page_constraints(self):
+        result = self.engine.retrieve_relevant_chunks(
+            "Explain section 2 and the sapphire policy",
+            active_doc="report.pdf",
+        )
+
+        self.assertTrue(result)
+        self.assertEqual({chunk["metadata"]["page_number"] for chunk in result}, {1})
+
+    def test_queries_without_page_reference_keep_normal_retrieval(self):
+        result = self.engine.retrieve_relevant_chunks(
+            "What does the sapphire policy say?",
+            active_doc="report.pdf",
+        )
+
+        self.assertTrue(result)
+        self.assertEqual({chunk["metadata"]["page_number"] for chunk in result}, {1})
+
+    def test_missing_page_keeps_existing_no_context_response(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = MindGateEngine(workspace_dir=directory)
+            engine.vector_store.upsert_chunks([{
+                "chunk_id": "report-p1",
+                "text": "Only page one has extractable text.",
+                "metadata": {"file_name": "report.pdf", "page_number": 1},
+            }])
+
+            with patch(
+                "modules.app.urllib.request.urlopen",
+                side_effect=URLError("Unexpected inference request."),
+            ):
+                events = list(engine.ask_stream(
+                    "What is written on page 2?",
+                    active_doc="report.pdf",
+                ))
+            history = engine.get_chat_history()
+            engine.close()
+
+        payloads = [
+            json.loads(line[6:])
+            for event in events
+            for line in event.splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertIn(
+            "Is document me is question ka context nahi mila.",
+            [payload.get("token") for payload in payloads],
+        )
+        self.assertEqual([message["role"] for message in history], ["user", "assistant"])
+
+
+class StreamingIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.engine = MindGateEngine(workspace_dir=self.directory.name)
+        self.engine.vector_store.upsert_chunks([{
+            "chunk_id": "policy-p1",
+            "text": "Refunds are available within fourteen days.",
+            "metadata": {
+                "file_name": "policy.pdf",
+                "page_number": 1,
+                "line_start": 1,
+                "line_end": 1,
+            },
+        }])
+
+    def tearDown(self):
+        self.engine.close()
+        self.directory.cleanup()
+
+    @staticmethod
+    def _line(response="", done=False, done_reason=None):
+        payload = {"response": response, "done": done}
+        if done_reason is not None:
+            payload["done_reason"] = done_reason
+        return (json.dumps(payload) + "\n").encode("utf-8")
+
+    @staticmethod
+    def _payloads(events):
+        return [
+            json.loads(line[6:])
+            for event in events
+            for line in event.splitlines()
+            if line.startswith("data: ")
+        ]
+
+    def _run_mocked_stream(self, stream):
+        with patch.object(self.engine, "_ensure_ollama_model_available"):
+            with patch("modules.app.urllib.request.urlopen", return_value=stream):
+                return list(self.engine.ask_stream(
+                    "How long are refunds available?",
+                    active_doc="policy.pdf",
+                ))
+
+    def _saved_highlights(self):
+        return self.engine.container_memory.handle_at_trigger("")["matching_highlights"]
+
+    def test_valid_terminal_event_archives_complete_stream(self):
+        stream = io.BytesIO(
+            self._line("Refunds are available", done=False)
+            + self._line(" for fourteen days.", done=True, done_reason="stop")
+        )
+
+        payloads = self._payloads(self._run_mocked_stream(stream))
+        assistant_messages = [
+            message for message in self.engine.get_chat_history()
+            if message["role"] == "assistant"
+        ]
+
+        self.assertEqual(
+            "".join(payload.get("token", "") for payload in payloads),
+            "Refunds are available for fourteen days.",
+        )
+        self.assertEqual(len(assistant_messages), 1)
+        self.assertEqual(
+            assistant_messages[0]["content"],
+            "Refunds are available for fourteen days.",
+        )
+        self.assertEqual(len(self._saved_highlights()), 1)
+
+    def test_stream_without_terminal_event_is_incomplete_and_not_archived(self):
+        stream = io.BytesIO(self._line("Partial answer", done=False))
+
+        payloads = self._payloads(self._run_mocked_stream(stream))
+
+        self.assertTrue(any("terminal event" in payload.get("error", "") for payload in payloads))
+        self.assertEqual(
+            [message["role"] for message in self.engine.get_chat_history()],
+            ["user"],
+        )
+        self.assertEqual(self._saved_highlights(), [])
+
+    def test_stream_exception_is_reported_without_archiving_partial_output(self):
+        class FailingStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def __iter__(self):
+                yield StreamingIntegrityTests._line("Partial answer", done=False)
+                raise OSError("connection dropped")
+
+        payloads = self._payloads(self._run_mocked_stream(FailingStream()))
+
+        self.assertTrue(any("connection dropped" in payload.get("error", "") for payload in payloads))
+        self.assertEqual(
+            [message["role"] for message in self.engine.get_chat_history()],
+            ["user"],
+        )
+        self.assertEqual(self._saved_highlights(), [])
+
+    def test_output_length_finish_reason_is_reported_and_not_archived(self):
+        stream = io.BytesIO(
+            self._line("Truncated answer", done=True, done_reason="length")
+        )
+
+        payloads = self._payloads(self._run_mocked_stream(stream))
+
+        self.assertTrue(any("length limit" in payload.get("error", "") for payload in payloads))
+        self.assertEqual(
+            [message["role"] for message in self.engine.get_chat_history()],
+            ["user"],
+        )
+        self.assertEqual(self._saved_highlights(), [])
+
+
+class DocumentUnderstandingEvaluationTests(unittest.TestCase):
+    def test_broad_overview_keeps_middle_chunks_in_retrieval_and_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = VectorStoreManager(storage_dir=directory)
+            chunks = [
+                {
+                    "chunk_id": f"overview-{index}",
+                    "text": f"Section {index} contains unique finding number {index}.",
+                    "metadata": {
+                        "file_name": "large-report.pdf",
+                        "page_number": index + 1,
+                        "line_start": 1,
+                        "line_end": 1,
+                    },
+                }
+                for index in range(24)
+            ]
+            engine = MindGateEngine.__new__(MindGateEngine)
+            engine.vector_store = store
+            engine.latest_uploaded_file = "large-report.pdf"
+            store.upsert_chunks(chunks)
+
+            retrieved = engine.retrieve_relevant_chunks(
+                "Explain everything written in this PDF",
+                active_doc="large-report.pdf",
+            )
+            prompt, _ = engine._build_prompt_and_citations(
+                "Explain everything written in this PDF",
+                retrieved,
+                "large-report.pdf",
+            )
+            store.close()
+
+        retrieved_ids = {chunk["chunk_id"] for chunk in retrieved}
+        self.assertEqual(retrieved_ids, {chunk["chunk_id"] for chunk in chunks})
+        self.assertIn("unique finding number 12", prompt)
+
+    def test_prompt_discloses_when_context_budget_omits_document_chunks(self):
+        engine = MindGateEngine.__new__(MindGateEngine)
+        engine.latest_uploaded_file = "large-report.pdf"
+        chunks = [
+            {
+                "text": f"Evidence block {index}. " + ("detail " * 900),
+                "metadata": {
+                    "file_name": "large-report.pdf",
+                    "page_number": index + 1,
+                    "line_start": 1,
+                    "line_end": 8,
+                },
+            }
+            for index in range(3)
+        ]
+
+        prompt, _ = engine._build_prompt_and_citations(
+            "Explain everything written in this PDF",
+            chunks,
+            "large-report.pdf",
+        )
+
+        self.assertIn("CONTEXT LIMITATION", prompt)
+        self.assertIn("cannot claim this is a complete document explanation", prompt)
 
 
 class ApiBoundaryTests(unittest.TestCase):
