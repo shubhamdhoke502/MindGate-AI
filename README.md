@@ -108,28 +108,28 @@ Provides the interface for document uploads, conversations, source references, a
 | Backend Runtime          | Python 3.10 / 3.11                |
 | API Framework            | FastAPI                           |
 | PDF Processing           | PyMuPDF (`fitz`)                  |
-| Local AI Runtime         | Ollama / llama.cpp                |
-| Language Models          | Phi-3 Mini, Qwen 1.5B, Llama 3 8B |
-| Embedding Models         | BGE-M3 / BGE-Small-EN             |
-| Vector Database          | ChromaDB                          |
+| Local AI Runtime         | Ollama                             |
+| Language Models          | Locally configured Ollama model   |
+| Embedding Models         | Not used by current retrieval     |
+| Document Index           | SQLite FTS5 / BM25                |
 | Local Memory             | JSON / SQLite                     |
-| Archive Compression      | ZIP / zstandard                   |
-| Desktop Interface Design | Tauri + React                     |
-| Workspace Storage        | Local SSD / HDD                   |
+| Desktop Interface        | Local FastAPI service and browser UI |
+| Workspace Storage        | Workspace-local files and SQLite  |
 
-The stack describes the system architecture specified for MindGate AI. Individual components may vary between the current implementation and the complete architecture.
+The table describes the current runtime. ChromaDB, embeddings, archive
+compression, and a Tauri/React shell are not part of the current implementation.
 
 ## 5. Document Ingestion Pipeline
 
-The document ingestion pipeline converts uploaded PDFs into structured, searchable local data.
+The document ingestion pipeline converts supported documents into structured,
+searchable local data.
 
 1. **PDF Input:** The user imports a document through the application interface.
 2. **Text Extraction:** PyMuPDF extracts document text and page information.
 3. **Coordinate Mapping:** Extracted text is associated with page numbers, line ranges, and bounding-box coordinates.
 4. **Smart Chunking:** Text is divided into paragraph chunks containing approximately 5–8 lines, with 1–2 overlapping lines to preserve context.
-5. **Embedding Generation:** A local embedding model converts chunks into numerical vector representations.
-6. **Indexing:** Vectors and associated metadata are stored in the local document index.
-7. **Workspace Association:** Document records and indexed passages remain associated with their respective workspace and source document.
+5. **Indexing:** Extracted text and metadata are stored in the workspace-local SQLite FTS5 index for BM25 lexical retrieval.
+6. **Workspace Association:** Document records and indexed passages remain associated with their respective workspace and source document.
 
 ## 6. RAG-Based Question Answering
 
@@ -160,9 +160,14 @@ Grounded Answer
 Page / Line Citation
 ```
 
-The architecture specifies retrieval of the two most relevant chunks, followed by context injection into the local model.
+Page-specific questions use the requested page's indexed metadata. Broad document
+overview requests retrieve all chunks for the selected document; other questions
+use SQLite BM25, query-clause searches, and reciprocal-rank fusion. Context is
+bounded before it reaches the local model, and the prompt discloses when chunks
+could not fit; a truncated context is not represented as a complete overview.
 
-Responses are designed to be direct, factual, and traceable to their supporting document passages.
+Responses are designed to be direct, factual, and traceable to their supporting
+document passages.
 
 **Citation format:**
 
