@@ -3,6 +3,7 @@ import os
 import re
 import unicodedata
 import ipaddress
+import time
 import urllib.request
 from pathlib import Path
 import logging
@@ -19,6 +20,66 @@ from modules.resource_manager import SystemResourceManager
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MindGateEngine")
+
+_PAGE_NUMBER_WORDS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "zeroth": 0,
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+    "seventh": 7,
+    "eighth": 8,
+    "ninth": 9,
+    "tenth": 10,
+    "eleventh": 11,
+    "twelfth": 12,
+    "thirteenth": 13,
+    "fourteenth": 14,
+    "fifteenth": 15,
+    "sixteenth": 16,
+    "seventeenth": 17,
+    "eighteenth": 18,
+    "nineteenth": 19,
+    "twentieth": 20,
+}
+_PAGE_NUMBER_TOKEN = (
+    r"(?:\d+(?:st|nd|rd|th)?|"
+    + "|".join(sorted(_PAGE_NUMBER_WORDS, key=len, reverse=True))
+    + r")"
+)
+_PAGE_REFERENCE = re.compile(
+    rf"\bpage(?:\s+(?:number|no\.?))?\s*(?:#\s*)?"
+    rf"(?P<after>{_PAGE_NUMBER_TOKEN})\b"
+    rf"|\b(?P<before>{_PAGE_NUMBER_TOKEN})\s+page\b",
+    flags=re.IGNORECASE,
+)
+_RRF_RANK_CONSTANT = 60
+_MAX_RETRIEVAL_SUBQUERIES = 9
+_MAX_RETRIEVED_CHUNKS = 12
+
 
 class MindGateEngine:
     def __init__(
@@ -136,13 +197,30 @@ class MindGateEngine:
         }
         return [term for term in terms if term and term not in stop_words and len(term) > 1]
 
+    @staticmethod
+    def _extract_page_number(query: str) -> Optional[int]:
+        page_numbers = []
+        for match in _PAGE_REFERENCE.finditer(query or ""):
+            token = match.group("after") or match.group("before")
+            numeric_match = re.fullmatch(r"(\d+)(?:st|nd|rd|th)?", token, flags=re.IGNORECASE)
+            page_numbers.append(
+                int(numeric_match.group(1))
+                if numeric_match
+                else _PAGE_NUMBER_WORDS[token.casefold()]
+            )
+
+        if not page_numbers or len(set(page_numbers)) != 1:
+            return None
+        return page_numbers[0]
+
     @classmethod
     def _is_document_overview_query(cls, query: str) -> bool:
         query_words = set(re.findall(r"[\w]+", (query or "").casefold(), flags=re.UNICODE))
         overview_markers = {
-            "about", "complete", "content", "contents", "describe", "detail",
-            "detailed", "document", "documents", "entire", "explain", "full",
-            "overview", "summarise", "summarize", "summary", "written",
+            "about", "all", "complete", "content", "contents", "describe",
+            "detail", "detailed", "document", "documents", "entire",
+            "everything", "explain", "file", "full", "overview", "pdf",
+            "summarise", "summarize", "summary", "written",
         }
         focus_terms = set(cls._normalize_query_terms(query)) - overview_markers
         return bool(query_words & overview_markers) and not focus_terms
@@ -183,7 +261,12 @@ class MindGateEngine:
         return " ".join(dict.fromkeys(variants))
 
     @classmethod
-    def _interpret_query(cls, query: str, conversation_history: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def _interpret_query(
+        cls,
+        query: str,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+        active_doc: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Lightweight, local-only intent and follow-up interpretation."""
         normalized = unicodedata.normalize("NFKC", query or "").strip()
         lowered = normalized.casefold()
@@ -208,15 +291,21 @@ class MindGateEngine:
 
         resolved_query = normalized
         followup = bool(re.search(
-            r"\b(it|this|that|these|those|previous|second point|again|more detail)\b"
+            r"\b(it|its|this|that|these|those|they|them|their|previous|former|"
+            r"latter|same|above|second point|again|more detail)\b|"
+            r"\b(?:same thing|same concept)\b"
             r"|^(iske|iska|iski|is document|iska|ye|isse|thoda|aur)\b",
             lowered,
         ))
+        recent_user = ""
+        recent_assistant = ""
         if followup and conversation_history:
-            recent_user = ""
-            recent_assistant = ""
             skipped_current_user = False
-            for message in reversed(conversation_history[-8:]):
+            relevant_history = [
+                message for message in conversation_history[-8:]
+                if message.get("file_name") == active_doc
+            ]
+            for message in reversed(relevant_history):
                 if message.get("role") == "assistant" and not recent_assistant:
                     recent_assistant = str(message.get("content") or "")[:600]
                 if message.get("role") == "user" and not recent_user:
@@ -230,14 +319,31 @@ class MindGateEngine:
             if recent_user:
                 resolved_query = f"{recent_user} {normalized}"
 
+        followup_context = None
+        if followup and (recent_user or recent_assistant):
+            followup_context = {
+                "previous_user": recent_user,
+                "previous_assistant": recent_assistant,
+            }
+
         return {
             "original": normalized,
             "resolved": resolved_query,
             "intent": intent,
             "detail": detail,
             "followup": followup,
+            "followup_context": followup_context,
             "terms": cls._normalize_query_terms(resolved_query),
         }
+
+    @staticmethod
+    def _split_retrieval_subqueries(query: str) -> List[str]:
+        clauses = re.split(
+            r"\b(?:and|or|also|versus|vs\.?|with|against|aur|और|तुलना)\b|[,;]",
+            query,
+            flags=re.IGNORECASE,
+        )
+        return [clause.strip() for clause in clauses if len(clause.strip()) >= 3]
 
     @staticmethod
     def _deduplicate_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -265,30 +371,22 @@ class MindGateEngine:
             history = self.get_chat_history()
         except (AttributeError, OSError, ValueError):
             history = []
-        interpretation = self._interpret_query(query, history)
+        interpretation = self._interpret_query(query, history, target_doc)
         resolved_query = interpretation["resolved"]
 
+        page_number = self._extract_page_number(query)
+        if page_number is None:
+            page_number = self._extract_page_number(resolved_query)
+        if page_number is not None:
+            if not target_doc:
+                return []
+            return self.vector_store.get_chunks_for_page(target_doc, page_number)
+
         if target_doc and self._is_document_overview_query(resolved_query):
-            all_chunks = self.vector_store.get_all_chunks_for_file(target_doc, limit=None)
-            overview_limit = 12
-            if len(all_chunks) > overview_limit:
-                last_index = len(all_chunks) - 1
-                all_chunks = [
-                    all_chunks[round(index * last_index / (overview_limit - 1))]
-                    for index in range(overview_limit)
-                ]
-            return self._deduplicate_chunks(all_chunks)
+            return self.vector_store.get_all_chunks_for_file(target_doc, limit=None)
 
         intent = interpretation["intent"]
         subqueries = [resolved_query]
-        if intent in {"comparison", "extraction"}:
-            section_parts = re.split(
-                r"\b(?:and|or|versus|vs\.?|with|against|aur|और|तुलना)\b|[,;]",
-                resolved_query,
-                flags=re.IGNORECASE,
-            )
-            subqueries.extend(part.strip() for part in section_parts if len(part.strip()) >= 3)
-
         section_numbers = re.findall(
             r"\bsection\s*([0-9]+(?:\.[0-9]+)*)",
             resolved_query,
@@ -296,6 +394,15 @@ class MindGateEngine:
         )
         if section_numbers:
             subqueries.extend(f"section {number}" for number in section_numbers)
+        subqueries.extend(self._split_retrieval_subqueries(resolved_query))
+        subqueries = list(dict.fromkeys(subqueries))
+        if len(subqueries) > _MAX_RETRIEVAL_SUBQUERIES:
+            logger.info(
+                "Limiting retrieval subqueries from %d to %d.",
+                len(subqueries),
+                _MAX_RETRIEVAL_SUBQUERIES,
+            )
+            subqueries = subqueries[:_MAX_RETRIEVAL_SUBQUERIES]
 
         merged: Dict[str, Dict[str, Any]] = {}
         for subquery in subqueries:
@@ -316,7 +423,7 @@ class MindGateEngine:
                         f"{metadata.get('line_end', '')}"
                     )
                 current = merged.setdefault(chunk_id, {"chunk": chunk, "score": 0})
-                current["score"] += max(1, 8 - rank)
+                current["score"] += 1 / (_RRF_RANK_CONSTANT + rank + 1)
 
         ranked = sorted(merged.values(), key=lambda item: item["score"], reverse=True)
         retrieved_chunks = [item["chunk"] for item in ranked]
@@ -345,13 +452,18 @@ class MindGateEngine:
                     if len(retrieved_chunks) >= 5:
                         break
 
-        limit = 10 if intent in {"summary", "comparison", "extraction", "calculation", "evidence"} else 6
+        base_limit = 10 if intent in {"summary", "comparison", "extraction", "calculation", "evidence"} else 6
+        limit = min(
+            _MAX_RETRIEVED_CHUNKS,
+            max(base_limit, len(subqueries) * 2),
+        )
         return self._deduplicate_chunks(retrieved_chunks)[:limit]
 
     def _build_prompt_and_citations(self, query: str, retrieved_chunks: List[Dict[str, Any]], active_doc: Optional[str] = None):
         context_str = ""
         citations = []
         context_budget = 12000
+        context_truncated = False
 
         for idx, item in enumerate(retrieved_chunks):
             meta = item.get("metadata", {})
@@ -369,6 +481,7 @@ class MindGateEngine:
                 f"{chunk_text}\n\n"
             )
             if len(context_str) + len(block) > context_budget:
+                context_truncated = True
                 remaining = context_budget - len(context_str)
                 if remaining < 500:
                     break
@@ -394,7 +507,7 @@ class MindGateEngine:
             history = self.get_chat_history()
         except (AttributeError, OSError, ValueError):
             history = []
-        interpretation = self._interpret_query(query, history)
+        interpretation = self._interpret_query(query, history, active_doc)
         style_instructions = {
             "summary": "Preserve the document's key conclusions and return a structured summary.",
             "comparison": "Compare the relevant sections explicitly, identifying similarities, differences, and conflicts.",
@@ -404,6 +517,23 @@ class MindGateEngine:
             "evidence": "Return the exact supporting passage first, then briefly explain how it supports the claim.",
             "answer": "Answer the actual question directly and concisely unless the request requires detail.",
         }
+        followup_context = interpretation.get("followup_context") or {}
+        conversation_context = ""
+        if followup_context:
+            conversation_context = (
+                "CONVERSATION CONTEXT (for reference resolution only; "
+                "not document evidence):\n"
+                f"Previous user message: {followup_context.get('previous_user', '')}\n"
+                f"Previous assistant response: "
+                f"{followup_context.get('previous_assistant', '')}\n"
+            )
+        context_limit_notice = ""
+        if context_truncated:
+            context_limit_notice = (
+                "CONTEXT LIMITATION: Some retrieved document chunks did not fit in the "
+                "context budget. You cannot claim this is a complete document "
+                "explanation; explicitly disclose that the provided context is partial.\n"
+            )
 
         system_prompt = (
             "You are MindGate AI, an expert offline document analysis engine.\n"
@@ -420,6 +550,8 @@ class MindGateEngine:
             "7. Distinguish explicit facts from conclusions. Do not add claims beyond the cited context.\n"
             "8. Support important factual claims with the corresponding SOURCE number; never invent source locations.\n"
             "9. Answer in the user's requested language unless the source must be quoted in its original language.\n"
+            f"{conversation_context}"
+            f"{context_limit_notice}"
             f"DOCUMENT CONTEXT:\n{context_str}\n"
             f"USER QUESTION: {query}\n\n"
             "ANSWER:"
@@ -482,7 +614,14 @@ class MindGateEngine:
 
         self.chat_history.save_message(role="user", content=query, file_name=active_doc)
 
+        retrieval_started = time.perf_counter()
         retrieved_chunks = self.retrieve_relevant_chunks(query, active_doc)
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
+        logger.info(
+            "RAG retrieval timing: %.1f ms (%d chunks).",
+            retrieval_ms,
+            len(retrieved_chunks),
+        )
 
         if not retrieved_chunks:
             no_ctx_msg = "Is document me is question ka context nahi mila."
@@ -492,7 +631,9 @@ class MindGateEngine:
             return {"answer": no_ctx_msg, "citations": []}
 
         system_prompt, citations = self._build_prompt_and_citations(query, retrieved_chunks, active_doc)
+        model_check_started = time.perf_counter()
         self._ensure_ollama_model_available()
+        model_check_ms = (time.perf_counter() - model_check_started) * 1000
 
         url = f"{self.ollama_host}/api/generate"
         payload = {
@@ -503,16 +644,28 @@ class MindGateEngine:
         }
 
         try:
+            generation_started = time.perf_counter()
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=180) as response:
                 res = json.loads(response.read().decode("utf-8"))
                 if res.get("error"):
                     raise RuntimeError(str(res["error"]))
+                done_reason = res.get("done_reason")
+                if isinstance(done_reason, str) and done_reason.casefold() == "length":
+                    raise RuntimeError(
+                        "Ollama stopped generation at the output length limit."
+                    )
                 slm_response = res.get("response", "")
+            generation_ms = (time.perf_counter() - generation_started) * 1000
         except Exception as e:
             logger.error("Local Ollama inference failed: %s", e, exc_info=True)
             raise RuntimeError(f"Local Ollama inference failed: {e}") from e
+        logger.info(
+            "Ollama sync timing: model_check_ms=%.1f generation_ms=%.1f",
+            model_check_ms,
+            generation_ms,
+        )
 
         if not isinstance(slm_response, str) or not slm_response.strip():
             logger.error("Local Ollama returned an empty response.")
@@ -541,7 +694,14 @@ class MindGateEngine:
 
         self.chat_history.save_message(role="user", content=query, file_name=active_doc)
 
+        retrieval_started = time.perf_counter()
         retrieved_chunks = self.retrieve_relevant_chunks(query, active_doc)
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
+        logger.info(
+            "RAG retrieval timing: %.1f ms (%d chunks).",
+            retrieval_ms,
+            len(retrieved_chunks),
+        )
 
         if not retrieved_chunks:
             no_ctx_msg = "Is document me is question ka context nahi mila."
@@ -553,12 +713,14 @@ class MindGateEngine:
             return
 
         system_prompt, citations = self._build_prompt_and_citations(query, retrieved_chunks, active_doc)
+        model_check_started = time.perf_counter()
         try:
             self._ensure_ollama_model_available()
         except RuntimeError as exc:
             logger.error("Local Ollama model validation failed: %s", exc)
             yield f"data: {json.dumps({'error': str(exc), 'done': True}, ensure_ascii=False)}\n\n"
             return
+        model_check_ms = (time.perf_counter() - model_check_started) * 1000
 
         yield f"data: {json.dumps({'citations': citations})}\n\n"
 
@@ -572,6 +734,8 @@ class MindGateEngine:
 
         full_response = ""
         saw_done = False
+        generation_started = time.perf_counter()
+        first_token_at = None
         try:
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
@@ -584,16 +748,54 @@ class MindGateEngine:
                         token = decoded.get("response", "")
                         if not isinstance(token, str):
                             raise RuntimeError("Local Ollama returned a non-text response token.")
-                        done = decoded.get("done", False)
+                        done = decoded.get("done") is True
+                        done_reason = decoded.get("done_reason")
+                        if (
+                            done
+                            and isinstance(done_reason, str)
+                            and done_reason.casefold() == "length"
+                        ):
+                            raise RuntimeError(
+                                "Ollama stopped generation at the output length limit."
+                            )
                         full_response += token
+                        if token and first_token_at is None:
+                            first_token_at = time.perf_counter()
                         if done:
                             saw_done = True
+                            finished_at = time.perf_counter()
+                            logger.info(
+                                "Ollama stream timing: model_check_ms=%.1f ttft_ms=%s "
+                                "generation_ms=%.1f",
+                                model_check_ms,
+                                (
+                                    f"{(first_token_at - generation_started) * 1000:.1f}"
+                                    if first_token_at is not None
+                                    else "unavailable"
+                                ),
+                                (finished_at - generation_started) * 1000,
+                            )
                         yield f"data: {json.dumps({'token': token, 'done': done})}\n\n"
+                        if done:
+                            break
             if not saw_done:
-                yield f"data: {json.dumps({'token': '', 'done': True})}\n\n"
+                raise RuntimeError("Ollama stream ended before a valid terminal event.")
             if not full_response.strip():
                 raise RuntimeError("Local Ollama returned an empty response.")
         except Exception as e:
+            elapsed_ms = (time.perf_counter() - generation_started) * 1000
+            ttft_ms = (
+                f"{(first_token_at - generation_started) * 1000:.1f}"
+                if first_token_at is not None
+                else "unavailable"
+            )
+            logger.info(
+                "Ollama stream timing: model_check_ms=%.1f ttft_ms=%s "
+                "generation_ms=%.1f outcome=error",
+                model_check_ms,
+                ttft_ms,
+                elapsed_ms,
+            )
             logger.error("Local Ollama streaming failed: %s", e, exc_info=True)
             error_data = {"error": f"Local Ollama inference failed: {e}", "done": True}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
