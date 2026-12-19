@@ -7,8 +7,12 @@ Browser UI (served locally)
     ├── Upload: PDF / TXT / Markdown / DOCX
     │      └── bounded streaming upload → workspace staging → parser → chunk cache
     │                                                 └── workspace-local SQLite FTS5 index
-    ├── Query → workspace + optional file filter → local BM25 ranking (top 2)
-    │                                          └── local Ollama → answer + source metadata
+    ├── Query → workspace + optional file filter
+    │             ├── explicit page → page-metadata lookup
+    │             ├── broad overview → all chunks for the selected document
+    │             └── other queries → local BM25 + clause searches + RRF
+    │                                          └── context-bounded Ollama prompt
+    │                                                 └── answer + source metadata
     └── @ recall → workspace-local JSON memory
 ```
 
@@ -30,15 +34,29 @@ matching, not a multilingual semantic embedding model. A requested active docume
 always a hard filter: an empty result does not trigger a search of other files.
 Hindi and Marathi text is normalized and exact-script searchable, but an English
 query does not automatically retrieve a Hindi/Marathi passage (and vice versa).
+Explicit page references bypass BM25 and use the selected document's 1-based page
+metadata. Broad overviews include all indexed chunks for that document before
+prompt construction. Other queries are searched as a whole and, when clause
+separators are present, as bounded subqueries; the results are merged using
+reciprocal-rank fusion. At most nine retrieval queries (including the original
+question) and twelve unique chunks are used per question. Follow-up turns can
+supply reference-resolution context only when they belong to the same selected
+document; chat history is not treated as source evidence.
 
 The engine injects only retrieved text and source coordinates into the local
-Ollama prompt. The UI displays source citations as links to the cited PDF page.
+Ollama prompt, with a 12,000-character context budget. If retrieved chunks exceed
+that budget, the prompt tells the model the context is partial and not to claim a
+complete overview. The UI displays source citations as links to the cited PDF page.
 Summary, key-points, and action-items chips submit grounded queries. Successful
 answers and source coordinates are saved to workspace memory and associated
 with the active document in persistent chat history. The archived "key fact" is
 the answer text itself; no separate fact-extraction model runs. Ollama failures are
 surfaced to the caller; the application does not fabricate an answer when
 local inference fails.
+
+The engine logs retrieval duration separately. Synchronous generation logs model
+availability-check and generation durations; streaming logs model-check time,
+time to first token, and time to the Ollama terminal event.
 
 ## Privacy and storage
 
