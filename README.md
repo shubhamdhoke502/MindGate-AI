@@ -165,6 +165,10 @@ overview requests retrieve all chunks for the selected document; other questions
 use SQLite BM25, query-clause searches, and reciprocal-rank fusion. Context is
 bounded before it reaches the local model, and the prompt discloses when chunks
 could not fit; a truncated context is not represented as a complete overview.
+When evidence exceeds the 12,000-character prompt budget, MindGate processes
+document-order batches locally and consolidates grounded findings before the
+final answer. The existing no-context response remains in use when no batch
+contains relevant evidence.
 
 Responses are designed to be direct, factual, and traceable to their supporting
 document passages.
