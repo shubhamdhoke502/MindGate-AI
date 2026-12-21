@@ -11,7 +11,9 @@
   direct page-metadata retrieval, query-clause searches merged by reciprocal-rank
   fusion, and all-chunk retrieval for broad document overviews.
 - Prompt context is capped at 12,000 characters; omitted retrieved chunks are
-  disclosed to the model, so a truncated overview is not presented as complete.
+  are processed through an 8,000-character document-order map/reduce pass before
+  final synthesis. The no-context response is preserved when every batch lacks
+  relevant evidence.
 - Same-document recent conversation turns support follow-up reference resolution
   but are explicitly separated from document evidence.
 - Separate retrieval, model-check, synchronous generation, streaming time-to-first-token,
@@ -40,7 +42,7 @@ limits, corruption recovery, cross-origin rejection, Ollama error handling, and
 upload/index/chat/stream/history flows. Answer-engine coverage also includes
 lexical expansion, multi-part and page-specific retrieval, broad-overview coverage,
 same-document follow-up context, streaming completion integrity, and intent-aware
-prompts. The full root-level discovery command currently passes **42 tests**. It
+prompts. The full root-level discovery command currently passes **44 tests**. It
 does not require Ollama.
 
 Final static checks also passed: Python `compileall`, parsing the UI's inline
