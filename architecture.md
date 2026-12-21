@@ -44,9 +44,14 @@ supply reference-resolution context only when they belong to the same selected
 document; chat history is not treated as source evidence.
 
 The engine injects only retrieved text and source coordinates into the local
-Ollama prompt, with a 12,000-character context budget. If retrieved chunks exceed
-that budget, the prompt tells the model the context is partial and not to claim a
-complete overview. The UI displays source citations as links to the cited PDF page.
+Ollama prompt, with a 12,000-character context budget. When retrieved evidence
+exceeds that budget, the engine processes 8,000-character document-order batches
+with the existing local model, extracts grounded findings from each batch, and
+uses those findings for one final synthesized answer. This prevents the old
+first-bounded-block truncation behavior. If all batches contain no relevant
+evidence, the existing no-context response is preserved. The final prompt
+preserves source citations and discloses that evidence was consolidated in
+batches. The UI displays source citations as links to the cited PDF page.
 Summary, key-points, and action-items chips submit grounded queries. Successful
 answers and source coordinates are saved to workspace memory and associated
 with the active document in persistent chat history. The archived "key fact" is
