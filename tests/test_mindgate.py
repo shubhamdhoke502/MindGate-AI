@@ -769,6 +769,68 @@ class StreamingIntegrityTests(unittest.TestCase):
 
 
 class DocumentUnderstandingEvaluationTests(unittest.TestCase):
+    def test_long_overview_context_is_split_into_bounded_batches(self):
+        engine = MindGateEngine.__new__(MindGateEngine)
+        chunks = [
+            {
+                "text": f"Evidence block {index}. " + ("detail " * 900),
+                "metadata": {
+                    "file_name": "large-report.pdf",
+                    "page_number": index + 1,
+                    "line_start": 1,
+                    "line_end": 8,
+                },
+            }
+            for index in range(3)
+        ]
+
+        batches = engine._split_context_batches(chunks, max_characters=8000)
+
+        self.assertGreaterEqual(len(batches), 2)
+        for batch in batches:
+            self.assertLessEqual(
+                sum(len(str(chunk.get("text") or "")) for chunk in batch),
+                8000,
+            )
+
+    def test_long_overview_uses_map_reduce_and_preserves_citations(self):
+        engine = MindGateEngine.__new__(MindGateEngine)
+        engine.latest_uploaded_file = "large-report.pdf"
+        chunks = [
+            {
+                "text": f"Evidence block {index}. " + ("detail " * 900),
+                "metadata": {
+                    "file_name": "large-report.pdf",
+                    "page_number": index + 1,
+                    "line_start": 1,
+                    "line_end": 8,
+                },
+            }
+            for index in range(3)
+        ]
+        calls = []
+
+        def fake_sync(prompt, num_predict=None):
+            calls.append((prompt, num_predict))
+            if "batch 1" in prompt.casefold():
+                return "Batch one finding."
+            if "batch 2" in prompt.casefold():
+                return "Batch two finding."
+            return "Batch three finding."
+
+        engine._generate_sync_prompt = fake_sync
+        prompt, citations, ready = engine._prepare_generation_context(
+            "Explain everything written in this PDF",
+            chunks,
+            "large-report.pdf",
+        )
+
+        self.assertTrue(ready)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("MAP/REDUCE CONTEXT", prompt)
+        self.assertIn("Batch one finding.", prompt)
+        self.assertEqual(len(citations), 3)
+
     def test_broad_overview_keeps_middle_chunks_in_retrieval_and_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
             store = VectorStoreManager(storage_dir=directory)
