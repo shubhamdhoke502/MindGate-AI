@@ -79,6 +79,8 @@ _PAGE_REFERENCE = re.compile(
 _RRF_RANK_CONSTANT = 60
 _MAX_RETRIEVAL_SUBQUERIES = 9
 _MAX_RETRIEVED_CHUNKS = 12
+_CONTEXT_BUDGET = 12000
+_MAP_BATCH_BUDGET = 8000
 
 
 class MindGateEngine:
@@ -364,6 +366,186 @@ class MindGateEngine:
             unique.append(chunk)
         return unique
 
+    @staticmethod
+    def _split_context_batches(
+        chunks: List[Dict[str, Any]],
+        max_characters: int = _MAP_BATCH_BUDGET,
+    ) -> List[List[Dict[str, Any]]]:
+        batches: List[List[Dict[str, Any]]] = []
+        current: List[Dict[str, Any]] = []
+        current_characters = 0
+        for chunk in chunks:
+            text = str(chunk.get("text") or "").strip()
+            if not text:
+                continue
+            if current and current_characters + len(text) > max_characters:
+                batches.append(current)
+                current = []
+                current_characters = 0
+            current.append(chunk)
+            current_characters += len(text)
+        if current:
+            batches.append(current)
+        return batches
+
+    @staticmethod
+    def _format_context_batch(
+        chunks: List[Dict[str, Any]],
+        active_doc: Optional[str] = None,
+        start_index: int = 1,
+    ) -> str:
+        blocks = []
+        for offset, chunk in enumerate(chunks):
+            meta = chunk.get("metadata") or {}
+            file_name = meta.get("file_name", active_doc or "Document")
+            page_number = meta.get("page_number", meta.get("page"))
+            line_start = meta.get("line_start")
+            line_end = meta.get("line_end")
+            blocks.append(
+                f"--- SOURCE {start_index + offset}: {file_name}, "
+                f"page {page_number if page_number is not None else 'not available'}, "
+                f"lines {line_start}-{line_end if line_end is not None else line_start if line_start is not None else 'not available'} ---\n"
+                f"{str(chunk.get('text') or '').strip()}\n"
+            )
+        return "\n".join(blocks)
+
+    @staticmethod
+    def _extract_citations(
+        chunks: List[Dict[str, Any]],
+        active_doc: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        citations = []
+        seen = set()
+        for chunk in chunks:
+            meta = chunk.get("metadata") or {}
+            file_name = meta.get("file_name", active_doc or "Document")
+            page_number = meta.get("page_number", meta.get("page"))
+            line_start = meta.get("line_start")
+            line_end = meta.get("line_end")
+            if not file_name or page_number is None:
+                continue
+            citation_lines = (
+                f"{line_start}-{line_end}"
+                if line_start is not None and line_end is not None
+                else "not available"
+            )
+            key = (file_name, page_number, citation_lines)
+            if key in seen:
+                continue
+            seen.add(key)
+            citations.append({
+                "file_name": file_name,
+                "page": page_number,
+                "lines": citation_lines,
+                "citation_text": str(chunk.get("text") or "")[:500],
+            })
+        return citations
+
+    def _generate_sync_prompt(
+        self,
+        system_prompt: str,
+        num_predict: Optional[int] = None,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": self.ollama_model,
+            "prompt": system_prompt,
+            "stream": False,
+            "options": {"temperature": 0.1},
+        }
+        if num_predict is not None:
+            payload["options"]["num_predict"] = num_predict
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.ollama_host}/api/generate",
+            data=data,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=180) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        if result.get("error"):
+            raise RuntimeError(str(result["error"]))
+        if result.get("done") is not True:
+            raise RuntimeError("Ollama returned an incomplete synchronous response.")
+        done_reason = result.get("done_reason")
+        if isinstance(done_reason, str) and done_reason.casefold() == "length":
+            raise RuntimeError("Ollama stopped generation at the output length limit.")
+        answer = result.get("response", "")
+        if not isinstance(answer, str) or not answer.strip():
+            raise RuntimeError("Local Ollama returned an empty response.")
+        return answer.strip()
+
+    def _prepare_generation_context(
+        self,
+        query: str,
+        retrieved_chunks: List[Dict[str, Any]],
+        active_doc: Optional[str] = None,
+    ) -> tuple[str, List[Dict[str, Any]], bool]:
+        context_text = self._format_context_batch(retrieved_chunks, active_doc)
+        if len(context_text) <= _CONTEXT_BUDGET:
+            prompt, citations = self._build_prompt_and_citations(
+                query,
+                retrieved_chunks,
+                active_doc,
+            )
+            return prompt, citations, True
+
+        batches = self._split_context_batches(retrieved_chunks)
+        summaries = []
+        for batch_index, batch in enumerate(batches, start=1):
+            batch_context = self._format_context_batch(
+                batch,
+                active_doc,
+                start_index=1,
+            )
+            map_prompt = (
+                "You are extracting evidence for a document QA system.\n"
+                "Use only the supplied SOURCE blocks. Do not use outside knowledge.\n"
+                "Return a focused, factual list of findings relevant to the question.\n"
+                "Preserve names, numbers, dates, qualifications, and page/line references.\n"
+                "Do not invent missing facts. If no supplied block is relevant, return exactly:\n"
+                "NO RELEVANT EVIDENCE\n\n"
+                f"USER QUESTION: {query}\n\n"
+                f"DOCUMENT SOURCE BLOCKS (batch {batch_index} of {len(batches)}):\n"
+                f"{batch_context}\n\n"
+                "GROUNDED FINDINGS:"
+            )
+            summary = self._generate_sync_prompt(map_prompt, num_predict=1200)
+            if summary and summary.casefold() != "no relevant evidence":
+                first_meta = batch[0].get("metadata") or {}
+                summaries.append({
+                    "text": (
+                        f"Batch {batch_index} evidence:\n{summary}"
+                    ),
+                    "metadata": {
+                        "file_name": first_meta.get("file_name", active_doc),
+                        "page_number": first_meta.get("page_number"),
+                        "line_start": first_meta.get("line_start"),
+                        "line_end": batch[-1].get("metadata", {}).get("line_end"),
+                    },
+                })
+
+        if not summaries:
+            no_ctx_msg = "Is document me is question ka context nahi mila."
+            return no_ctx_msg, [], False
+
+        final_prompt, _ = self._build_prompt_and_citations(
+            query,
+            summaries,
+            active_doc,
+        )
+        final_prompt = final_prompt.replace(
+            "CRITICAL RULES:\n",
+            "MAP/REDUCE CONTEXT: The evidence below was extracted in document-order "
+            "batches and consolidated for this answer. Preserve every cited fact; do "
+            "not claim information beyond these batch summaries.\n"
+            "CRITICAL RULES:\n",
+        )
+        return (
+            final_prompt,
+            self._extract_citations(retrieved_chunks, active_doc),
+            True,
+        )
+
     def retrieve_relevant_chunks(self, query: str, active_doc: Optional[str] = None) -> List[Dict[str, Any]]:
         """Retrieve chunks from the selected document or this workspace only."""
         target_doc = active_doc
@@ -630,33 +812,31 @@ class MindGateEngine:
             )
             return {"answer": no_ctx_msg, "citations": []}
 
-        system_prompt, citations = self._build_prompt_and_citations(query, retrieved_chunks, active_doc)
         model_check_started = time.perf_counter()
         self._ensure_ollama_model_available()
         model_check_ms = (time.perf_counter() - model_check_started) * 1000
-
-        url = f"{self.ollama_host}/api/generate"
-        payload = {
-            "model": self.ollama_model,
-            "prompt": system_prompt,
-            "stream": False,
-            "options": {"temperature": 0.1}
-        }
+        try:
+            system_prompt, citations, context_ready = self._prepare_generation_context(
+                query,
+                retrieved_chunks,
+                active_doc,
+            )
+        except Exception as exc:
+            logger.error("Local Ollama context synthesis failed: %s", exc, exc_info=True)
+            raise RuntimeError(f"Local Ollama context synthesis failed: {exc}") from exc
+        if not context_ready:
+            no_ctx_msg = "Is document me is question ka context nahi mila."
+            self.chat_history.save_message(
+                role="assistant",
+                content=no_ctx_msg,
+                citations=[],
+                file_name=active_doc,
+            )
+            return {"answer": no_ctx_msg, "citations": []}
 
         try:
             generation_started = time.perf_counter()
-            data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=180) as response:
-                res = json.loads(response.read().decode("utf-8"))
-                if res.get("error"):
-                    raise RuntimeError(str(res["error"]))
-                done_reason = res.get("done_reason")
-                if isinstance(done_reason, str) and done_reason.casefold() == "length":
-                    raise RuntimeError(
-                        "Ollama stopped generation at the output length limit."
-                    )
-                slm_response = res.get("response", "")
+            slm_response = self._generate_sync_prompt(system_prompt)
             generation_ms = (time.perf_counter() - generation_started) * 1000
         except Exception as e:
             logger.error("Local Ollama inference failed: %s", e, exc_info=True)
@@ -712,7 +892,6 @@ class MindGateEngine:
             )
             return
 
-        system_prompt, citations = self._build_prompt_and_citations(query, retrieved_chunks, active_doc)
         model_check_started = time.perf_counter()
         try:
             self._ensure_ollama_model_available()
@@ -721,6 +900,27 @@ class MindGateEngine:
             yield f"data: {json.dumps({'error': str(exc), 'done': True}, ensure_ascii=False)}\n\n"
             return
         model_check_ms = (time.perf_counter() - model_check_started) * 1000
+        try:
+            system_prompt, citations, context_ready = self._prepare_generation_context(
+                query,
+                retrieved_chunks,
+                active_doc,
+            )
+        except Exception as exc:
+            logger.error("Local Ollama context synthesis failed: %s", exc, exc_info=True)
+            yield f"data: {json.dumps({'error': f'Local Ollama inference failed: {exc}', 'done': True}, ensure_ascii=False)}\n\n"
+            return
+        if not context_ready:
+            no_ctx_msg = "Is document me is question ka context nahi mila."
+            yield f"data: {json.dumps({'citations': []})}\n\n"
+            yield f"data: {json.dumps({'token': no_ctx_msg, 'done': True})}\n\n"
+            self.chat_history.save_message(
+                role="assistant",
+                content=no_ctx_msg,
+                citations=[],
+                file_name=active_doc,
+            )
+            return
 
         yield f"data: {json.dumps({'citations': citations})}\n\n"
 
